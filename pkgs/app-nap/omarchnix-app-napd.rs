@@ -79,6 +79,7 @@ struct ClientInfo {
     pid: i32,
     class: String,
     workspace_id: i64,
+    pinned: bool,
 }
 
 /// Never nap/freeze terminals, compositor/shell chrome, audio, voice, or sovereign tools.
@@ -275,13 +276,13 @@ fn hypr_set_anr_dialog(sock_dir: &Path, enabled: bool) {
 /// Minimal, allocation-light JSON array scanner for Hyprland `j/monitors` activeWorkspace ids.
 fn parse_visible_workspaces(json: &str) -> HashSet<i64> {
     let mut out = HashSet::new();
-    let mut rest = json;
-    while let Some(pos) = rest.find("\"activeWorkspace\"") {
-        rest = &rest[pos + "\"activeWorkspace\"".len()..];
-        if let Some(id_pos) = rest.find("\"id\"") {
-            let after = &rest[id_pos + 4..];
-            if let Some(val) = parse_leading_i64(after) {
-                out.insert(val);
+    for field in [r#""activeWorkspace""#, r#""specialWorkspace""#] {
+        for rest in json.split(field).skip(1) {
+            let workspace = rest.split('}').next().unwrap_or_default();
+            if let Some(id) = extract_i64_field(workspace, r#""id""#) {
+                if id != 0 {
+                    out.insert(id);
+                }
             }
         }
     }
@@ -346,6 +347,9 @@ fn parse_client_object(obj: &str) -> Option<ClientInfo> {
         pid,
         class,
         workspace_id,
+        pinned: obj.split_once(r#""pinned""#)
+            .and_then(|(_, tail)| tail.trim_start().strip_prefix(':'))
+            .is_some_and(|tail| tail.trim_start().starts_with("true")),
     })
 }
 
@@ -414,17 +418,21 @@ fn user_app_cgroup_for_pid(pid: i32, uid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Return PIDs currently holding active/running PipeWire audio streams (only queried right before
-/// transitioning a scope into Hard Freeze, never on an idle timer).
-fn active_audio_pids() -> HashSet<i32> {
-    let mut pids = HashSet::new();
-    let Ok(out) = Command::new("pw-dump").arg("Node").output() else {
-        return pids;
-    };
+/// Query only on a proposed transition. Failed discovery keeps the scope active.
+fn active_audio_pids() -> Option<HashSet<i32>> {
+    let out = Command::new("timeout").args(["1", "pw-dump", "Node"]).output().ok()?;
     if !out.status.success() {
-        return pids;
+        return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    if !text.contains("PipeWire:Interface:Node") {
+        return None;
+    }
+    Some(audio_nodes(text))
+}
+
+fn audio_nodes(text: &str) -> HashSet<i32> {
+    let mut pids = HashSet::new();
     // Split on top-level Node entries and capture application.process.id for any `"state": "running"` node.
     for chunk in text.split("\"type\": \"PipeWire:Interface:Node\"") {
         if chunk.contains("\"state\": \"running\"") {
@@ -449,7 +457,7 @@ fn cgroup_contains_any_pid(cg: &Path, targets: &HashSet<i32>) -> bool {
         return false;
     }
     let Ok(raw) = fs::read_to_string(cg.join("cgroup.procs")) else {
-        return false;
+        return true;
     };
     raw.lines()
         .filter_map(|l| l.trim().parse::<i32>().ok())
@@ -602,7 +610,7 @@ impl AppNapController {
             let Some(cg) = user_app_cgroup_for_pid(c.pid, self.uid) else {
                 continue;
             };
-            let is_vis = visible_ws.contains(&c.workspace_id);
+            let is_vis = c.pinned || visible_ws.is_empty() || visible_ws.contains(&c.workspace_id);
             *cg_visible.entry(cg.clone()).or_insert(false) |= is_vis;
             let entry = cg_eligible.entry(cg).or_insert(true);
             if !is_freeze_eligible(&c.class) {
@@ -637,7 +645,7 @@ impl AppNapController {
         };
 
         let mut next_wakeup: Option<Duration> = None;
-        let mut audio_pids_cache: Option<HashSet<i32>> = None;
+        let mut audio_pids_cache = None;
 
         for (cg, &visible) in &cg_visible {
             if visible || !cg_eligible.get(cg).copied().unwrap_or(false) {
@@ -664,16 +672,17 @@ impl AppNapController {
                 continue;
             }
 
-            // Never hard-freeze an app that owns a running PipeWire stream
-            if desired_idle == NapState::Frozen {
-                let audio_pids = audio_pids_cache.get_or_insert_with(active_audio_pids);
-                if cgroup_contains_any_pid(cg, audio_pids) {
-                    if self.states.get(cg).copied() != Some(NapState::SoftNapped) {
-                        apply_state(cg, self.uid, NapState::SoftNapped);
-                        self.states.insert(cg.clone(), NapState::SoftNapped);
-                    }
-                    continue;
+            let audio = audio_pids_cache.get_or_insert_with(active_audio_pids);
+            if audio.as_ref().is_none_or(|pids| cgroup_contains_any_pid(cg, pids)) {
+                if self.states.remove(cg).is_some() {
+                    apply_state(cg, self.uid, NapState::Active);
                 }
+                // Retry only after another grace period, never on every compositor event.
+                self.hidden_since.insert(cg.clone(), now);
+                next_wakeup = Some(next_wakeup.map_or(delay, |t| t.min(delay)));
+                continue;
+            }
+            if desired_idle == NapState::Frozen {
                 // Suppress Hyprland's ANR dialog before freezing so missed Wayland pings don't
                 // trigger false-positive "Application Not Responding" popups.
                 self.suppress_anr_if_needed(sock_dir);
@@ -701,6 +710,8 @@ fn is_relevant_hypr_event(line: &str) -> bool {
         || line.starts_with("closewindow>>")
         || line.starts_with("movewindow>>")
         || line.starts_with("movewindowv2>>")
+        || line.starts_with("pin>>")
+        || line.starts_with("activespecialv2>>")
         || line.starts_with("activespecial>>")
         || line.starts_with("configreloaded>>")
 }
@@ -804,6 +815,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_special_and_audio_are_protected() {
+        let ids = parse_visible_workspaces(r#"[{"activeWorkspace":{"id":4},"specialWorkspace":{"id":-99}}]"#);
+        assert!(ids.contains(&4) && ids.contains(&-99));
+        assert!(parse_client_object(r#"{"pid":7,"workspace":{"id":4},"pinned":true}"#).unwrap().pinned);
+        assert!(is_relevant_hypr_event("pin>>0x123,1"));
+        let pids = audio_nodes(r#"{"type": "PipeWire:Interface:Node","state": "running","application.process.id": "123"}"#);
+        assert!(pids.contains(&123));
+    }
 
     #[test]
     fn reload_before_wait_wakes_the_event_loop() {
