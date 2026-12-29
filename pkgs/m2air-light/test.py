@@ -1,0 +1,92 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import light
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        light.SYS = root
+        light.RUNTIME = root
+        light.STATE = root / "state"
+        self.sensor = root / "bus/iio/devices/iio:device6"
+        self.sensor.mkdir(parents=True)
+        (self.sensor / "name").write_text("aop-sensors-als")
+        self.dpms = root / "class/drm/card1-eDP-1/dpms"
+        self.dpms.parent.mkdir(parents=True)
+        self.dpms.write_text("On")
+        for device in light.DEVICES.values():
+            path = root / "class" / device
+            path.mkdir(parents=True)
+            (path / "max_brightness").write_text("100")
+            (path / "brightness").write_text("45")
+        self.level = root / "class" / light.DEVICES["display"] / "brightness"
+
+    def test_sensor(self):
+        path = self.sensor / "in_illuminance_input"
+        path.write_text("34.2")
+        self.assertEqual(light.ambient(), 34.2)
+        for value in ("nan", "-1", "inf", "unknown"):
+            path.write_text(value)
+            with self.assertRaises(ValueError):
+                light.ambient()
+
+    def test_policy(self):
+        self.assertEqual(light.targets(0, False, -25)["display"], 12)
+        self.assertEqual(light.targets(20000, False, 0), {"display": 100, "keyboard": 0})
+        self.assertGreater(light.targets(100, True, 0)["display"],
+                           light.targets(100, False, 0)["display"])
+        self.assertGreater(light.targets(20, False, 0)["keyboard"], 0)
+
+    @patch("light.write")
+    def test_blank_and_idle(self, write):
+        channel = light.Channel("display")
+        for name in ("omarchy-brightness-zero", "m2air-light-idle",
+                     "omarchy-brightness-keyboard-kbd_backlight"):
+            marker = light.RUNTIME / name
+            marker.touch()
+            channel.adjust(90)
+            marker.unlink()
+        self.dpms.write_text("Off")
+        channel.adjust(90)
+        self.dpms.write_text("On")
+        self.level.write_text("0")
+        channel.adjust(90)
+        write.assert_not_called()
+
+    @patch("light.time.sleep")
+    @patch("light.write")
+    def test_deadband_transition_manual(self, write, sleep):
+        steps = []
+
+        def update(device, value):
+            steps.append(value)
+            (device / "brightness").write_text(str(value))
+
+        write.side_effect = update
+        channel = light.Channel("display")
+        channel.adjust(47)
+        self.assertFalse(steps)
+        channel.adjust(52)
+        self.assertEqual(steps, [48, 51, 52])
+        self.level.write_text("98")
+        channel.adjust(52)
+        self.assertFalse(light.automatic("display"))
+        light.Channel("display").adjust(52)
+        self.assertEqual(self.level.read_text(), "98")
+        self.assertTrue(light.automatic("keyboard"))
+
+    @patch("light.write")
+    def test_readback_failure(self, write):
+        with self.assertRaises(ValueError):
+            light.Channel("display").adjust(80)
+        self.assertFalse(light.automatic("display"))
+
+
+if __name__ == "__main__":
+    unittest.main()

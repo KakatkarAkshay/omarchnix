@@ -29,6 +29,7 @@ let
   brightnessctl = "${pkgs.brightnessctl}/bin/brightnessctl";
   jq = "${pkgs.jq}/bin/jq";
   systemctl = "${pkgs.systemd}/bin/systemctl";
+  idleLight = ''"$XDG_RUNTIME_DIR/m2air-light-idle"'';
   dimKbd = cfg.keyboard.backlight.dimOnIdle or true;
   kbdOffCmd =
     if shellPkg != null then
@@ -83,8 +84,8 @@ in
       listener = [
         {
           timeout = 180;
-          on-timeout = "[ -f \"$HOME/.local/state/omarchy/indicators/stay-awake\" ] || { { [ -f \"\${XDG_RUNTIME_DIR:-/tmp}/omarchy-brightness-zero\" ] || ${brightnessctl} -s set 10%; }${lib.optionalString dimKbd "; ${kbdOffCmd}"}; }";
-          on-resume = "[ -f \"$HOME/.local/state/omarchy/indicators/stay-awake\" ] || { { [ -f \"\${XDG_RUNTIME_DIR:-/tmp}/omarchy-brightness-zero\" ] || ${brightnessctl} -r; }${lib.optionalString dimKbd "; ${kbdRestoreCmd}"}; }";
+          on-timeout = "[ -f \"$HOME/.local/state/omarchy/indicators/stay-awake\" ] || { ${pkgs.coreutils}/bin/touch ${idleLight}; { [ -f \"\${XDG_RUNTIME_DIR:-/tmp}/omarchy-brightness-zero\" ] || ${brightnessctl} -s set 10%; }${lib.optionalString dimKbd "; ${kbdOffCmd}"}; }";
+          on-resume = "[ -f \"$HOME/.local/state/omarchy/indicators/stay-awake\" ] || { { [ -f \"\${XDG_RUNTIME_DIR:-/tmp}/omarchy-brightness-zero\" ] || ${brightnessctl} -r; }${lib.optionalString dimKbd "; ${kbdRestoreCmd}"}; }; ${pkgs.coreutils}/bin/rm -f ${idleLight}";
         }
         {
           timeout = 360;

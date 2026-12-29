@@ -57,6 +57,8 @@ in
   imports = [
     ./aurora-sep.nix
     ./m2air-power.nix
+    ./m2air-sleep.nix
+    ./m2air-light.nix
   ];
 
   options.omarchnix.hardware.m2air = {
@@ -94,6 +96,7 @@ in
     experiments = {
       lazyRcu = lib.mkEnableOption "experimental lazy RCU callbacks (rebuilds the kernel)";
       normalTicks = lib.mkEnableOption "standard idle tick suppression without isolating P cores";
+      menuIdle = lib.mkEnableOption "compare the menu idle governor against TEO";
     };
 
     efficiencyCoreSteering = lib.mkOption {
@@ -460,7 +463,7 @@ in
         };
       };
       boot.kernelParams = [
-        "cpuidle.governor=teo"
+        (if cfg.experiments.menuIdle then "cpuidle.governor=menu" else "cpuidle.governor=teo")
         "workqueue.power_efficient=1"
         "pcie_aspm.policy=powersupersave"
       ]
