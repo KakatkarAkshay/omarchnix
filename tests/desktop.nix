@@ -128,9 +128,10 @@ pkgs.testers.runNixOSTest {
     paths = [ pkgs.qemu_kvm ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
-      for bin in qemu-kvm qemu-system-x86_64; do
+      for bin in qemu-kvm qemu-system-x86_64 qemu-system-aarch64; do
         if [ -e "$out/bin/$bin" ]; then
           wrapProgram "$out/bin/$bin" \
+            --run 'set -- "''${@/#virtio-gpu-pci/virtio-gpu-gl-pci}"' \
             --set SDL_VIDEODRIVER offscreen \
             --set LIBGL_ALWAYS_SOFTWARE 1 \
             --set __EGL_VENDOR_LIBRARY_DIRS "${pkgs.mesa}/share/glvnd/egl_vendor.d" \
@@ -159,7 +160,8 @@ pkgs.testers.runNixOSTest {
       virtualisation = {
         memorySize = 2048;
         cores = 2;
-        qemu.options = [
+        # The ARM test driver already supplies a GPU. Upgrade it in the wrapper.
+        qemu.options = lib.optionals (!pkgs.stdenv.hostPlatform.isAarch64) [
           "-vga none"
           "-device virtio-vga-gl"
         ];
