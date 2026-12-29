@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory() as work:
     assert 0 < b["dt"] < 4 and b["ts"] > a["ts"]
     assert a['e_pct'] is None and a['irq'] is None
     assert "boost" in json.loads(b["details"])
+    assert json.loads(a["details"])["apps_seconds"] == 0
+    assert abs(json.loads(b["details"])["apps_seconds"] - b["dt"]) < .001
     assert "never-log-anything-else" not in str(list(map(tuple, con.execute("select * from samples"))))
     if a["watts"] is not None and b["watts"] is not None:
         wh = con.execute("select sum(wh) from hourly").fetchone()[0]
@@ -30,6 +32,7 @@ with tempfile.TemporaryDirectory() as work:
         assert con.execute("select count(*) from hourly").fetchone()[0] == 0
     con.execute("insert into samples(ts) values(1)")
     con.execute("insert into apps values(1,'other',5)")
+    con.execute("insert into switches values(1,'helium',240,4.2)")
     con.execute("insert into hourly values(0,100,1)")
     con.commit()
     with subprocess.Popen(exe + ['1','0']) as child:
@@ -44,7 +47,7 @@ with tempfile.TemporaryDirectory() as work:
         finally:
             child.terminate()
             child.wait(timeout=5)
-    for table in ('samples','apps','hourly'):
+    for table in ('samples','apps','switches','hourly'):
         assert con.execute(f"select count(*) from {table} where ts<2").fetchone()[0] == 0
     assert con.execute("pragma integrity_check").fetchone()[0] == "ok"
     con.close()
@@ -62,6 +65,29 @@ if [[ -n ${CC:-} ]]; then
 int main(void) {
   check(sqlite3_open(":memory:", &db));
   init();
+  // Same modulo 16384, reversed live traversal order, two sandbox layers.
+  struct task tasks[] = {
+    {16408, 21, 5, 2, classify("WPEWebProcess")},
+    {21, 20, 4, 0, classify("bwrap")},
+    {20, 19, 3, 0, classify("bwrap")},
+    {19, 1, 2, 0, classify("orb-webview-hos")},
+    {24, 19, 3, 9, classify("WPENetworkProce")},
+    {32, 1, 1, 1, classify(".rencal-wrapped")},
+    {33, 32, 2, 1, classify("WebKitWebProces")},
+  };
+  qsort(tasks,N(tasks),sizeof *tasks,by_pid);
+  #define OWNER(id) groups[attributed(tasks,N(tasks),find(tasks,N(tasks),id))]
+  if(strcmp(OWNER(16408),"orb-desktop/WPEWeb") ||
+     strcmp(OWNER(24),"orb-desktop/WPE network") ||
+     strcmp(OWNER(33),"rencal/WebKit") ||
+     strcmp(groups[classify("myprivateorb-desktop")],"other")) return 1;
+  tasks[0].birth=10; // reused parent cannot have spawned an older task
+  if(strcmp(OWNER(16408),"WPEWeb")) return 1;
+  struct task a=tasks[1], b=a;
+  b.ticks++;
+  if(!comparable(&a,&b) || comparable(&b,&a)) return 1;
+  b.birth++;
+  if(comparable(&a,&b)) return 1;
   integrate(3598, 3602, 4, 2, 10); // 2..6W in hour 0, 6..10W in hour 1
   integrate(3602, 3604, 2, 10, 10); // 20J
   integrate(3604, 3804, 0, 10, 10); // suspend

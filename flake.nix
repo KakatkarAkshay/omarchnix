@@ -250,6 +250,8 @@
           inherit (pkgs) omarchy-nearby;
           inherit (pkgs) orb-approvals;
           m2air-power = pkgs.callPackage ./pkgs/m2air-power { };
+          m2air-light = pkgs.callPackage ./pkgs/m2air-light { };
+          m2air-sleep = pkgs.callPackage ./pkgs/m2air-sleep { };
           shell-smoke = pkgs.writeShellScriptBin "shell-smoke" ''
             export PATH="${
               pkgs.lib.makeBinPath [
