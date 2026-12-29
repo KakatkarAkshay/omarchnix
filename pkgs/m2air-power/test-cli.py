@@ -57,6 +57,28 @@ class PowerTest(unittest.TestCase):
         self.assertEqual(c["matched_seconds"], 0)
         self.assertNotIn("delta_w", c)
 
+    def test_blocks_and_regression(self):
+        for i in range(32):
+            for j in range(1, 30):
+                self.sample(300*i + j*10, 10, 4 + (i % 3) + 3*(i >= 16), "ab"[i >= 16])
+        c = cli.report(self.db, 0, 9600)["comparison"]
+        self.assertTrue(c["regression_signal"])
+        self.assertLess(c["ci95_w"][0], c["delta_w"])
+        self.assertEqual(c, cli.report(self.db, 0, 9600)["comparison"])
+        self.assertNotIn("ci95_w", cli.report(self.db, 4500, 5100)["comparison"])
+
+    def test_switch_rates_and_weighted_cpu(self):
+        self.sample(30, 10, 6)
+        self.sample(50, 20, 6)
+        self.db.executescript("""
+            CREATE TABLE switches(ts,name,seconds,voluntary_s);
+            INSERT INTO switches VALUES(30,'orb',10,10),(50,'orb',20,4);
+            UPDATE samples SET details=json_set(details,'$.apps_seconds',dt);
+        """)
+        d = cli.report(self.db, 0, 60)
+        self.assertEqual(d["switches"][0]["voluntary_s"], 6)
+        self.assertEqual(d["apps"][0]["cpu_score"], 210)
+
     def test_archive(self):
         self.db.executemany("INSERT INTO hourly VALUES(?,?,?)", [(0, 3600, 8), (3600, 3600, 10)])
         self.sample(3600, 0, 10)

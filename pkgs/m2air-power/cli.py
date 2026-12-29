@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import random
 import sqlite3
 import subprocess
 import tempfile
@@ -72,6 +73,45 @@ class Average:
                     wh=round(self.joules / 3600, 4) if self.seconds else None)
 
 
+class Exposure(Average):
+    """Keep contiguous time blocks so individual samples are never treated as trials."""
+    def __init__(self):
+        super().__init__()
+        self.blocks = collections.defaultdict(Average)
+
+    def record(self, t, seconds, value):
+        self.add(seconds, value)
+        self.blocks[int((t - 1) // 300)].add(seconds, value)
+
+
+def uncertainty(matches, seconds):
+    # Fixed matched strata. Cluster residuals by five-minute wall clock block.
+    # Require replication within strata and across blocks on both sides.
+    if seconds < 1800:
+        return {}
+    scores = collections.Counter()
+    for side in (0, 1):
+        mass = collections.Counter()
+        for pair in matches:
+            item = pair[side]
+            if len(item.blocks) < 2:
+                return {}
+            weight = min(x.seconds for x in pair) / item.seconds / seconds
+            for block, part in item.blocks.items():
+                mass[block] += weight * part.seconds
+                residual = part.joules - part.seconds * item.joules / item.seconds
+                scores[block] += (2 * side - 1) * weight * residual
+        if len(mass) < 12 or max(mass.values()) > .2:
+            return {}
+    # Reproducible wild cluster bootstrap, conditional on observed overlap.
+    rng = random.Random(413)
+    values = [scores[k] for k in sorted(scores)]
+    draws = sorted(abs(sum(v * rng.choice((-1, 1)) for v in values)) for _ in range(999))
+    if draws[949] < 0.001:
+        return {}
+    return {"half_width": draws[949]}
+
+
 def paired(groups, before=None, after=None):
     """Match exact strata and weight both sides by the shorter exposure."""
     result = {"available": list(groups), "matched_seconds": 0}
@@ -91,14 +131,21 @@ def paired(groups, before=None, after=None):
         raise ValueError("choose two different configurations")
     result.update(before=a, after=b)
     x, y = Average(), Average()
-    for key in groups[a].keys() & groups[b].keys():
+    matches = []
+    for key in sorted(groups[a].keys() & groups[b].keys(), key=repr):
         left, right = groups[a][key], groups[b][key]
+        matches.append((left, right))
         dt = min(left.seconds, right.seconds)
         x.add(dt, left.mean())
         y.add(dt, right.mean())
     result["matched_seconds"] = round(x.seconds, 1)
     if x.seconds >= 60:
         result.update(before_w=x.mean(), after_w=y.mean(), delta_w=round(y.mean() - x.mean(), 3))
+        width = uncertainty(matches, x.seconds).get("half_width")
+        if width:
+            delta = result["delta_w"]
+            result["ci95_w"] = [round(delta - width, 3), round(delta + width, 3)]
+            result["regression_signal"] = delta - width > 0.25
     return result
 
 
@@ -122,10 +169,25 @@ def report(db, start, end, kernels=False, before=None, after=None):
     changes, previous, groups = [], None, {}
     activity = collections.Counter()
     apps = collections.defaultdict(list)
-    for t, name, cpu in db.execute("SELECT ts,name,cpu FROM apps WHERE ts BETWEEN ? AND ? ORDER BY ts,cpu DESC",
+    switches = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='switches'").fetchone():
+        switches = [dict(r) for r in db.execute("""
+            SELECT name, round(sum(seconds*voluntary_s)/sum(seconds),2) AS voluntary_s,
+                   round(sum(seconds),1) AS seconds FROM switches
+            WHERE ts-seconds>=? AND ts<=? AND seconds>0 GROUP BY name ORDER BY voluntary_s DESC
+        """, (start, end))]
+    previous_app = current_app = None
+    for t, name, cpu, details in db.execute("""SELECT ts,name,cpu,details FROM apps JOIN samples USING(ts)
+            WHERE ts BETWEEN ? AND ? ORDER BY ts,cpu DESC,name""",
                                    (start - 60, end)):
+        if t != current_app:
+            previous_app, current_app = current_app, t
         if t > start:
-            activity[name] += cpu
+            # Older collectors omitted this field. Estimate only across short gaps.
+            window = json.loads(details or "{}").get("apps_seconds")
+            if window is None:
+                window = t - previous_app if previous_app and t - previous_app <= 40 else 20
+            activity[name] += cpu * min(t - start, window)
         if cpu >= 1:
             apps[t].append(name)
     # The collector computes CPU deltas over the interval ending at each app snapshot.
@@ -183,17 +245,18 @@ def report(db, start, end, kernels=False, before=None, after=None):
         label = software.get("booted-kernel", row["kernel"]) if kernels else row["generation"]
         if not label:
             continue
-        group = groups.setdefault(label, collections.defaultdict(Average))
+        group = groups.setdefault(label, collections.defaultdict(Exposure))
         # No guessing through missing application observations or offline sensors.
         if (observation is None or observation - t > 40 or
-                any(row[k] is None for k in ("brightness", "temp", "ac", "displays", "profile", "e_pct"))
+                any(row[k] is None for k in ("brightness", "temp", "ac", "displays", "profile", "e_pct", "p_pct"))
                 or detail.get("dpms") is None):
             continue
         key = (row["ac"], int(row["brightness"] // 10), row["displays"], detail["dpms"],
                row["profile"], int(row["temp"] // 5), tuple(sorted(apps[observation][:2])),
-               int((row["e_pct"] + (row["p_pct"] or 0)) // 20),
+               int(row["e_pct"] // 10), int(row["p_pct"] // 5),
+               None if row["gpu_pct"] is None else int(row["gpu_pct"] // 5),
                detail.get("online"), detail.get("boost"), detail.get("e_max_khz"), detail.get("p_max_khz"))
-        group[key].add(dt, watts)
+        group[key].record(t, dt, watts)
     def events(table):
         return [dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE ts>? AND ts<=? ORDER BY ts", (start, end))]
     return dict(start=start, end=end, samples=samples, **power["watts"].summary(),
@@ -203,7 +266,7 @@ def report(db, start, end, kernels=False, before=None, after=None):
                 bucket_seconds=step, history=[dict(ts=k, **v.summary()) for k, v in timeline.items()],
                 app_observation_count=sum(t > start for t in apps),
                 apps=[dict(name=k, cpu_score=round(v, 2)) for k, v in activity.most_common(12)],
-                sleeps=events("sleeps"), incidents=events("incidents"), changes=changes,
+                switches=switches, sleeps=events("sleeps"), incidents=events("incidents"), changes=changes,
                 comparison=paired(groups, before, after))
 
 
@@ -214,8 +277,12 @@ def fmt(v, unit=""):
 def comparison(c):
     if "delta_w" not in c:
         return f"Insufficient shared conditions ({c['matched_seconds']:g} s). Need two revisions and ≥60 matched seconds."
+    ci = c.get("ci95_w")
+    note = f"Approx. 95% block CI {ci[0]:+.2f} to {ci[1]:+.2f} W." if ci else "Insufficient replicated blocks for CI."
+    if c.get("regression_signal"):
+        note += " Possible regression (>0.25 W)."
     return (f"{c['before']} → {c['after']}   {c['before_w']} → {c['after_w']} W   "
-            f"{c['delta_w']:+.3f} W over {c['matched_seconds']} matched seconds. Association only.")
+            f"{c['delta_w']:+.3f} W over {c['matched_seconds']} matched seconds. {note} Association only.")
 
 
 def application_rows(d):
@@ -239,6 +306,10 @@ def text_report(d, cmd):
     print(f"{d['samples']} samples • {d['coverage_pct']}% coverage • {fmt(d['watts'],' W')} system • {fmt(d['wh'],' Wh')} observed")
     if d["archived"]["seconds"]:
         print("Includes", d["archived"]["seconds"], "s of archived system totals. Other metrics use raw intervals only.")
+    if cmd in ("report", "diagnose", "apps") and d["switches"]:
+        print("Voluntary switches/s (surviving threads, wakeup proxy)")
+        for row in d["switches"][:12]:
+            print(row["name"], row["voluntary_s"], "over", row["seconds"], "s")
     if cmd == "history":
         for r in d["history"]:
             print(stamp(r["ts"]), fmt(r["watts"], " W"), fmt(r["wh"], " Wh"))

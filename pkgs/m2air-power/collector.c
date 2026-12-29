@@ -170,6 +170,9 @@ static void counters(struct counters *c) {
     }
     c->thermal_pressure[j] = number(CPU "cpu%d/thermal_pressure", j * 4);
   }
+  // An unavailable controller (or denied /proc/interrupts) is unknown.
+  for (size_t j = 0; j < N(irqnames); j++)
+    c->io[j] = NAN;
   f = fopen("/proc/interrupts", "r");
   while (f && fgets(buf, sizeof buf, f)) {
     char *p = strchr(buf, ':');
@@ -183,6 +186,8 @@ static void counters(struct counters *c) {
           double n = strtod(p, &end);
           if (end == p)
             break;
+          if (!isfinite(c->io[j]))
+            c->io[j] = 0;
           c->io[j] += n;
           p = end;
         }
@@ -264,57 +269,237 @@ static void slices(sqlite3_str *details, double dt) {
     }
   }
 }
-static const char *groups[] = {
-    "orb-locald",   "orb-desktop", "WebKit",  "WPEWeb",  "quickshell",
-    "Hyprland",     "helium",      "firefox", "ChatGPT", "pipewire",
-    "speakerguard", "nix",         "lean",    "rustc",   "clang",
-    "electron",     "chromium",    "other"};
+// Only recognize known executables or their Linux TASK_COMM_LEN truncations.
+// No process or thread identifier, free-form name or command line is persisted.
+static const char *groups[] = {"orb-locald",
+                               "orb-desktop",
+                               "WebKit",
+                               "WPEWeb",
+                               "quickshell",
+                               "Hyprland",
+                               "helium",
+                               "firefox",
+                               "ChatGPT",
+                               "pipewire",
+                               "speakerguard",
+                               "nix",
+                               "lean",
+                               "rustc",
+                               "clang",
+                               "electron",
+                               "chromium",
+                               "rencal",
+                               "WPE network",
+                               "orb-desktop/WPEWeb",
+                               "orb-desktop/WPE network",
+                               "orb-desktop/WebKit",
+                               "rencal/WebKit",
+                               "other"};
+static size_t group(const char *name) {
+  for (size_t i = 0; i < N(groups) - 1; i++)
+    if (!strcasecmp(name, groups[i]))
+      return i;
+  return N(groups) - 1;
+}
+static size_t classify(const char *name) {
+  if (*name == '.')
+    name++;
+  if (!strncasecmp(name, "orb-webview", 11) ||
+      !strncasecmp(name, "orb-desktop", 11))
+    return group("orb-desktop");
+  if (!strncasecmp(name, "WPENetwork", 10))
+    return group("WPE network");
+  if (!strncasecmp(name, "WPEWeb", 6))
+    return group("WPEWeb");
+  if (!strncasecmp(name, "WebKit", 6))
+    return group("WebKit");
+  for (size_t i = 0; i < N(groups) - 1; i++) {
+    size_t n = strlen(groups[i]);
+    if (!strncasecmp(name, groups[i], n) &&
+        (!name[n] || name[n] == '-' || name[n] == '_'))
+      return i;
+  }
+  return group("other");
+}
+
 struct task {
-  int pid;
+  int pid, ppid;
   unsigned long long birth, ticks;
+  size_t role;
 };
-static struct task tasks[16384];
-static void applications(long ts, double now) {
+static int by_pid(const void *a, const void *b) {
+  const struct task *x = a, *y = b;
+  return (x->pid > y->pid) - (x->pid < y->pid);
+}
+static const struct task *find(const struct task *all, size_t count, int pid) {
+  struct task key = {.pid = pid};
+  return bsearch(&key, all, count, sizeof key, by_pid);
+}
+static int read_task(struct task *t, int pid, const char *path) {
+  char buf[1024];
+  line(buf, sizeof buf, path);
+  char *p = strrchr(buf, ')'), *name = strchr(buf, '(');
+  if (!name || !p || p <= name)
+    return 0;
+  *p = 0;
+  unsigned long long u, s, b;
+  int parent;
+  if (sscanf(p + 1,
+             "%*s %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu %*s %*s "
+             "%*s %*s %*s %*s %llu",
+             &parent, &u, &s, &b) != 4)
+    return 0;
+  *t = (struct task){pid, parent, b, u + s, classify(name + 1)};
+  return 1;
+}
+// A sandbox can interpose multiple bwrap helpers. Only resolve known
+// renderer roles, never charge unrelated descendants of a compositor.
+static size_t attributed(const struct task *all, size_t count,
+                         const struct task *t) {
+  size_t role = t->role;
+  if (role != group("WebKit") && role != group("WPEWeb") &&
+      role != group("WPE network"))
+    return role;
+  for (int i = 0; i < 16 && t->ppid > 1; i++) {
+    const struct task *parent = find(all, count, t->ppid);
+    if (!parent || parent->birth > t->birth)
+      break;
+    if (parent->role == group("orb-desktop")) {
+      if (role == group("WPEWeb"))
+        return group("orb-desktop/WPEWeb");
+      if (role == group("WPE network"))
+        return group("orb-desktop/WPE network");
+      return group("orb-desktop/WebKit");
+    }
+    if (parent->role == group("rencal") && role == group("WebKit"))
+      return group("rencal/WebKit");
+    t = parent;
+  }
+  return role;
+}
+
+// Voluntary context switches are a scheduling proxy, not hardware wakeups.
+// Read all threads of recognized interactive applications every four minutes
+// while awake. Exclude short-lived threads and reused IDs. No extra timers.
+static int comparable(const struct task *last, const struct task *t) {
+  return last && last->pid == t->pid && last->birth == t->birth &&
+         last->role == t->role && t->ticks >= last->ticks;
+}
+static void switches(long ts, double now, int reset, const struct task *all,
+                     size_t count) {
+  static struct task snapshots[2][4096];
+  static size_t nprev;
+  static int slot;
   static double prev;
+  if (reset)
+    prev = 0;
+  if (prev && now - prev < 240)
+    return;
+  struct task *cur = snapshots[slot], *old = snapshots[!slot];
+  size_t n = 0;
+  double changes[N(groups)] = {0};
+  int seen[N(groups)] = {0};
+  for (size_t i = 0; i < count && n < N(snapshots[0]); i++) {
+    int pid = all[i].pid;
+    size_t role = all[i].role;
+    if (role == group("other") ||
+        (role >= group("nix") && role <= group("clang")))
+      continue;
+    char path[96];
+    snprintf(path, sizeof path, "/proc/%d/task", pid);
+    DIR *d = opendir(path);
+    if (!d)
+      continue;
+    struct dirent *e;
+    while (n < N(snapshots[0]) && (e = readdir(d))) {
+      int tid = atoi(e->d_name);
+      if (!tid)
+        continue;
+      snprintf(path, sizeof path, "/proc/%d/task/%d/stat", pid, tid);
+      struct task t;
+      if (!read_task(&t, tid, path))
+        continue;
+      snprintf(path, sizeof path, "/proc/%d/task/%d/status", pid, tid);
+      FILE *f = fopen(path, "r");
+      if (!f)
+        continue;
+      char buf[512];
+      int ok = 0;
+      while (fgets(buf, sizeof buf, f))
+        if (buf[0] == 'v' &&
+            sscanf(buf, "voluntary_ctxt_switches: %llu", &t.ticks) == 1) {
+          ok = 1;
+          break;
+        }
+      fclose(f);
+      if (!ok)
+        continue;
+      t.role = role;
+      cur[n++] = t;
+      const struct task *last = find(old, nprev, tid);
+      if (prev && comparable(last, &t)) {
+        changes[role] += t.ticks - last->ticks;
+        seen[role] = 1;
+      }
+    }
+    closedir(d);
+  }
+  if (n < N(snapshots[0])) {
+    qsort(cur, n, sizeof *cur, by_pid);
+    for (size_t i = 0; i < N(groups); i++)
+      if (seen[i])
+        sql("INSERT INTO switches VALUES(%ld,%Q,%.3f,%.3f)", ts, groups[i],
+            now - prev, changes[i] / (now - prev));
+    nprev = n;
+    slot = !slot;
+  } else
+    nprev = 0; // Discard incomplete samples.
+  prev = now;
+}
+
+static void applications(long ts, double now, double elapsed) {
+  static struct task snapshots[2][16384];
+  static int slot;
+  static size_t nprev;
+  struct task *cur = snapshots[slot], *old = snapshots[!slot];
+  size_t n = 0;
   double cpu[N(groups)] = {0};
   DIR *d = opendir("/proc");
-  if (!d)
+  if (!d) {
+    nprev = 0;
     return;
+  }
   struct dirent *e;
-  while ((e = readdir(d))) {
+  while (n < N(snapshots[0]) && (e = readdir(d))) {
     int pid = atoi(e->d_name);
     if (!pid)
       continue;
-    char path[64], buf[1024];
+    char path[64];
     snprintf(path, sizeof path, "/proc/%d/stat", pid);
-    line(buf, sizeof buf, path);
-    char *p = strrchr(buf, ')'), *name = strchr(buf, '(');
-    if (!name || !p || p < name)
-      continue;
-    *p = 0;
-    name++;
-    unsigned long long u, s, b;
-    if (sscanf(p + 1,
-               "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu %*s %*s "
-               "%*s %*s %*s %*s %llu",
-               &u, &s, &b) != 3)
-      continue;
-    struct task *t = &tasks[pid % N(tasks)];
-    if (t->pid == pid && t->birth == b && u + s >= t->ticks) {
-      size_t i = 0;
-      while (i < N(groups) - 1 && !strcasestr(name, groups[i]))
-        i++;
-      cpu[i] += u + s - t->ticks;
-    }
-    *t = (struct task){pid, b, u + s};
+    if (read_task(&cur[n], pid, path))
+      n++;
   }
   closedir(d);
-  if (prev && now > prev)
+  if (n == N(snapshots[0])) {
+    nprev = 0;
+    return;
+  }
+  qsort(cur, n, sizeof *cur, by_pid);
+  for (size_t i = 0; i < n; i++) {
+    struct task *t = &cur[i];
+    t->role = attributed(cur, n, t);
+    const struct task *last = find(old, nprev, t->pid);
+    if (elapsed > 0 && comparable(last, t))
+      cpu[t->role] += t->ticks - last->ticks;
+  }
+  switches(ts, now, !elapsed || !nprev, cur, n);
+  if (elapsed > 0)
     for (size_t i = 0; i < N(groups); i++)
       if (cpu[i])
         sql("INSERT INTO apps VALUES(%ld,%Q,%.3f)", ts, groups[i],
-            cpu[i] * 100 / sysconf(_SC_CLK_TCK) / (now - prev));
-  prev = now;
+            cpu[i] * 100 / sysconf(_SC_CLK_TCK) / elapsed);
+  slot = !slot;
+  nprev = n;
 }
 static void metric(sqlite3_str *s, const char *key, double v) {
   sqlite3_str_appendf(s, ",\"%w\":", key);
@@ -382,6 +567,8 @@ static void init(void) {
       "TEXT,profile TEXT,details TEXT);"
       "CREATE TABLE IF NOT EXISTS apps(ts INTEGER,name TEXT,cpu REAL,PRIMARY "
       "KEY(ts,name)) WITHOUT ROWID;"
+      "CREATE TABLE IF NOT EXISTS switches(ts INTEGER,name TEXT,seconds "
+      "REAL,voluntary_s REAL,PRIMARY KEY(ts,name)) WITHOUT ROWID;"
       "CREATE TABLE IF NOT EXISTS sleeps(ts INTEGER PRIMARY KEY,seconds "
       "REAL,wh REAL,wake TEXT);"
       "CREATE TABLE IF NOT EXISTS hourly(ts INTEGER PRIMARY KEY,seconds "
@@ -401,17 +588,20 @@ static void retain(long ts) {
   if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) > 50000) {
     check(sqlite3_finalize(st));
     st = NULL;
-    sql("DELETE FROM apps WHERE ts<=(SELECT ts FROM samples ORDER BY ts LIMIT "
+    sql("DELETE FROM switches WHERE ts<=(SELECT ts FROM samples ORDER BY ts "
+        "LIMIT 1 OFFSET (SELECT count(*)/10 FROM samples));"
+        "DELETE FROM apps WHERE ts<=(SELECT ts FROM samples ORDER BY ts LIMIT "
         "1 OFFSET (SELECT count(*)/10 FROM samples));"
         "DELETE FROM samples WHERE ts<=(SELECT ts FROM samples ORDER BY ts "
         "LIMIT 1 OFFSET (SELECT count(*)/10 FROM samples));");
   }
   check(sqlite3_finalize(st));
-  sql("DELETE FROM samples WHERE ts<%ld; DELETE FROM apps WHERE ts<%ld; DELETE "
+  sql("DELETE FROM switches WHERE ts<%ld; DELETE FROM samples WHERE ts<%ld; "
+      "DELETE FROM apps WHERE ts<%ld; DELETE "
       "FROM hourly WHERE ts<%ld; DELETE FROM sleeps WHERE ts<%ld; DELETE FROM "
       "incidents WHERE ts<%ld; PRAGMA incremental_vacuum(512)",
-      ts - 7 * 86400, ts - 7 * 86400, ts - 365 * 86400, ts - 365 * 86400,
-      ts - 90 * 86400);
+      ts - 7 * 86400, ts - 7 * 86400, ts - 7 * 86400, ts - 365 * 86400,
+      ts - 365 * 86400, ts - 90 * 86400);
 }
 int main(int argc, char **argv) {
   if (argc < 2 || argc > 4) {
@@ -491,6 +681,11 @@ int main(int argc, char **argv) {
     sqlite3_str_appendf(details,
                         "{\"online\":\"%w\",\"status\":\"%w\",\"dpms\":%d",
                         online, status, lit);
+    int scan_apps = !dt || now - last_apps >= 20 || now < deep_until ||
+                    (limit && k + 1 == limit);
+    double app_dt = dt && last_apps ? now - last_apps : 0;
+    if (scan_apps)
+      metric(details, "apps_seconds", app_dt);
     slices(details, dt);
     metric(details, "gpu_temp_raw", gtemp);
     metric(details, "gpu_temp_scale", gscale);
@@ -608,9 +803,8 @@ int main(int argc, char **argv) {
             "utilization')",
             ts);
       }
-      if (!last || now - last_apps >= 20 || now < deep_until ||
-          (limit && k + 1 == limit)) {
-        applications(ts, now);
+      if (scan_apps) {
+        applications(ts, now, app_dt);
         last_apps = now;
       }
     }
