@@ -943,6 +943,29 @@ let
           return w, h
         end
 
+        -- Positions from before the shift, by output name.
+        local shifted = {}
+
+        -- A rule named after the output does not inherit from a `desc:` rule, so
+        -- it has to carry the monitor's current settings along.
+        local function move_monitor(m, x, y)
+          hl.monitor({
+            output = m.name,
+            mode = string.format("%dx%d@%.3f", m.width, m.height, m.refresh_rate),
+            scale = string.format("%.6f", m.scale),
+            transform = m.transform,
+            position = string.format("%dx%d", x, y),
+          })
+        end
+
+        local function restore_shifted_monitors()
+          for _, m in ipairs(hl.get_monitors()) do
+            local origin = shifted[m.name]
+            if origin then move_monitor(m, origin.x, origin.y) end
+          end
+          shifted = {}
+        end
+
         local function normalize_monitor_origin()
           local mons = {}
           for _, m in ipairs(hl.get_monitors()) do
@@ -977,17 +1000,16 @@ let
           for _, m in ipairs(mons) do
             local nx = math.floor((m.x - min_x) + 0.5)
             local ny = math.floor((m.y - min_y) + 0.5)
-            hl.monitor({
-              output = m.name,
-              position = tostring(nx) .. "x" .. tostring(ny),
-            })
+            shifted[m.name] = shifted[m.name] or { x = m.x, y = m.y }
+            move_monitor(m, nx, ny)
           end
         end
 
         local function reconcile_monitor_origin(reapply_saved)
-          -- When an external display is plugged back in after shifting eDP-1
-          -- to 0x0, re-apply Omarchy's saved layout across all connected
-          -- monitors first so the multi-monitor arrangement is restored.
+          -- When a display is plugged back in after a shift, put the monitors
+          -- back and re-apply Omarchy's saved layout first so the multi-monitor
+          -- arrangement is restored.
+          if reapply_saved then restore_shifted_monitors() end
           if reapply_saved and o and o.monitor_settings and o.monitor_settings.apply then
             pcall(o.monitor_settings.apply, false)
           end
