@@ -951,6 +951,11 @@ let
           return w, h
         end
 
+        local function covers_origin(m, x, y)
+          local w, h = logical_size(m)
+          return x <= 0 and y <= 0 and x + w > 0 and y + h > 0
+        end
+
         -- Positions from before the shift, by output name.
         local shifted = {}
 
@@ -967,11 +972,21 @@ let
         end
 
         local function restore_shifted_monitors()
-          for _, m in ipairs(hl.get_monitors()) do
-            local origin = shifted[m.name]
-            if origin then move_monitor(m, origin.x, origin.y) end
+          local mons = hl.get_monitors()
+          local covered = false
+          for _, m in ipairs(mons) do
+            local origin = shifted[m.name] or m
+            covered = covered or covers_origin(m, origin.x, origin.y)
           end
-          shifted = {}
+          if not covered then return end
+
+          for _, m in ipairs(mons) do
+            local origin = shifted[m.name]
+            if origin then
+              move_monitor(m, origin.x, origin.y)
+              shifted[m.name] = nil
+            end
+          end
         end
 
         local function normalize_monitor_origin()
@@ -985,10 +1000,7 @@ let
 
           local min_x, min_y = nil, nil
           for _, m in ipairs(mons) do
-            local lw, lh = logical_size(m)
-            if m.x <= 0 and m.y <= 0 and (m.x + lw) > 0 and (m.y + lh) > 0 then
-              return
-            end
+            if covers_origin(m, m.x, m.y) then return end
             if min_x == nil or m.x < min_x then min_x = m.x end
             if min_y == nil or m.y < min_y then min_y = m.y end
           end
