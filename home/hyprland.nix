@@ -459,6 +459,10 @@ let
     ]
   ) workspaceIndices;
 
+  configuredMonitors = lib.filter (rule: rule ? output) (
+    lib.toList (config.wayland.windowManager.hyprland.settings.monitor or [ ])
+  );
+
   # Wrap hl.monitor (as Omarchy's wide-gamut.lua does for cm) so a bitdepth
   # survives every later rule, from the config or a `hyprctl eval` command.
   monitorBitdepthLua = lib.optionalString (cfg.monitorBitdepth != { }) ''
@@ -487,6 +491,10 @@ let
           rule.bitdepth = depth_for(rule.output or "")
         end
         return monitor(rule)
+      end
+      -- Rules from settings.monitor ran before the wrap: send those again.
+      for _, rule in ipairs(${lib.generators.toLua { } configuredMonitors}) do
+        if rule.bitdepth == nil and depth_for(rule.output) then hl.monitor(rule) end
       end
     end
   '';
