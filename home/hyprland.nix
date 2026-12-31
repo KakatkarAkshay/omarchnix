@@ -956,14 +956,25 @@ let
           return x <= 0 and y <= 0 and x + w > 0 and y + h > 0
         end
 
-        -- Positions from before the shift, by output name.
+        -- Another display may be plugged into the same port next, so rules and
+        -- positions belong to the display. Two equal ones only differ by port.
+        local function monitor_rule_name(m)
+          local description = m.description or ""
+          if description == "" then return m.name end
+          for _, other in ipairs(hl.get_monitors()) do
+            if other.name ~= m.name and other.description == description then return m.name end
+          end
+          return "desc:" .. description
+        end
+
+        -- Positions from before the shift, by rule name.
         local shifted = {}
 
-        -- A rule named after the output does not inherit from a `desc:` rule, so
-        -- it has to carry the monitor's current settings along.
+        -- A later rule replaces an earlier one, so it has to carry the monitor's
+        -- current settings along.
         local function move_monitor(m, x, y)
           hl.monitor({
-            output = m.name,
+            output = monitor_rule_name(m),
             mode = string.format("%dx%d@%.3f", m.width, m.height, m.refresh_rate),
             scale = string.format("%.6f", m.scale),
             transform = m.transform,
@@ -975,16 +986,17 @@ let
           local mons = hl.get_monitors()
           local covered = false
           for _, m in ipairs(mons) do
-            local origin = shifted[m.name] or m
+            local origin = shifted[monitor_rule_name(m)] or m
             covered = covered or covers_origin(m, origin.x, origin.y)
           end
           if not covered then return end
 
           for _, m in ipairs(mons) do
-            local origin = shifted[m.name]
+            local name = monitor_rule_name(m)
+            local origin = shifted[name]
             if origin then
               move_monitor(m, origin.x, origin.y)
-              shifted[m.name] = nil
+              shifted[name] = nil
             end
           end
         end
@@ -1020,7 +1032,8 @@ let
           for _, m in ipairs(mons) do
             local nx = math.floor((m.x - min_x) + 0.5)
             local ny = math.floor((m.y - min_y) + 0.5)
-            shifted[m.name] = shifted[m.name] or { x = m.x, y = m.y }
+            local name = monitor_rule_name(m)
+            shifted[name] = shifted[name] or { x = m.x, y = m.y }
             move_monitor(m, nx, ny)
           end
         end
